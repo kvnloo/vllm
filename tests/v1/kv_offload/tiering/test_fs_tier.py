@@ -51,7 +51,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
+from vllm.v1.kv_offload.tiering.base import JobResult, ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
@@ -271,6 +271,415 @@ def test_store_creates_file_and_lookup_succeeds(fs_tier):
     assert lookup_and_wait(tier, [key(1)]) == [LookupResult.HIT]
     dest = tier.file_mapper.get_file_name(key(1))
     assert os.path.exists(dest), f"Expected file at {dest}"
+
+
+def make_bounded_tier(
+    tmp_path,
+    max_blocks: int = 2,
+    *,
+    enable_kv_events: bool = False,
+    tp_size: int = 1,
+    rank: int = 0,
+):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    spec = _make_offloading_spec(
+        enable_kv_cache_events=enable_kv_events,
+        tp_size=tp_size,
+        rank=rank,
+    )
+    tier = FileSystemTierManager(
+        offloading_spec=spec,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        enable_kv_events=enable_kv_events,
+        max_bytes=max_blocks * tensor.stride(0) * tensor.element_size(),
+    )
+    return tier, tensor
+
+
+@pytest.mark.parametrize("replacement_count", [1, 2])
+def test_bounded_tier_evicts_least_recently_used(tmp_path, replacement_count):
+    tier, _ = make_bounded_tier(tmp_path)
+    try:
+        tier.submit_store(make_job(1, [key(1), key(2)]))
+        assert all(result.success for result in drain(tier))
+        # Load key(1) to heat it as MRU; key(2) stays LRU.
+        tier.submit_load(make_job(2, [key(1)], [3], is_promotion=True))
+        assert all(result.success for result in drain(tier))
+
+        tier.submit_store(
+            make_job(
+                3,
+                [key(3 + i) for i in range(replacement_count)],
+                [4, 5][:replacement_count],
+            )
+        )
+        assert all(result.success for result in drain(tier))
+
+        assert os.path.exists(tier.file_mapper.get_file_name(key(1))) == (
+            replacement_count == 1
+        )
+        assert not os.path.exists(tier.file_mapper.get_file_name(key(2)))
+        assert os.path.exists(tier.file_mapper.get_file_name(key(3)))
+        assert tier._cache_bytes <= tier.max_bytes
+    finally:
+        tier.shutdown()
+
+
+def test_bounded_tier_phase_a_heat_churn_lookup_restart_and_recompute(tmp_path):
+    """End-to-end bounded FS LRU contract: populate A/B, heat A, churn C,
+    verify eviction + lookup invalidation, restart accounting, and corrupt/deleted
+    block recompute fallback."""
+    tier, tensor = make_bounded_tier(tmp_path, max_blocks=2, enable_kv_events=True)
+    block_bytes = tensor.stride(0) * tensor.element_size()
+    try:
+        tensor[0].fill_(11.0)
+        tensor[1].fill_(22.0)
+        tensor[2].fill_(33.0)
+
+        # Populate A (key 1) and B (key 2).
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        tier.submit_store(make_job(2, [key(2)], [1]))
+        assert all(r.success for r in drain(tier))
+        assert lookup_and_wait(tier, [key(1), key(2)]) == [
+            LookupResult.HIT,
+            LookupResult.HIT,
+        ]
+        _ = list(tier.take_events())
+
+        # Heat A via real FS load so A becomes MRU and B stays LRU.
+        tier.submit_load(make_job(3, [key(1)], [4], is_promotion=True))
+        assert drain(tier)[0].success
+        assert torch.all(tensor[4] == 11.0)
+
+        # Churn C (key 3): must evict B before A and stay within max_bytes.
+        tier.submit_store(make_job(4, [key(3)], [2]))
+        assert drain(tier)[0].success
+        assert tier._cache_bytes <= tier.max_bytes
+        assert os.path.exists(tier.file_mapper.get_file_name(key(1)))
+        assert not os.path.exists(tier.file_mapper.get_file_name(key(2)))
+        assert os.path.exists(tier.file_mapper.get_file_name(key(3)))
+
+        # Evicted key B must be invalidated in _lookup_manager and emit removed event.
+        assert lookup_and_wait(tier, [key(2)]) == [LookupResult.MISS]
+        events = list(tier.take_events())
+        assert any(e.removed and key(2) in e.keys for e in events)
+        assert any((not e.removed) and key(3) in e.keys for e in events)
+
+        # Reuse A still hits and restores data accurately.
+        tensor[5].zero_()
+        assert lookup_and_wait(tier, [key(1)]) == [LookupResult.HIT]
+        tier.submit_load(make_job(5, [key(1)], [5], is_promotion=True))
+        assert drain(tier)[0].success
+        assert torch.all(tensor[5] == 11.0)
+    finally:
+        tier.shutdown()
+
+    # Restart with same directory: startup scan reconstructs exact byte budget.
+    restarted = FileSystemTierManager(
+        offloading_spec=_make_offloading_spec(enable_kv_cache_events=False),
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        max_bytes=2 * block_bytes,
+    )
+    try:
+        assert restarted._cache_bytes == 2 * block_bytes
+        # Failure control: corrupt/truncate key(3) between lookup and load ->
+        # load fails cleanly (triggers recompute), removes corrupt file, and
+        # reconciles _cache_bytes downward without leaking budget.
+        assert lookup_and_wait(restarted, [key(3)]) == [LookupResult.HIT]
+        path3 = restarted.file_mapper.get_file_name(key(3))
+        with open(path3, "wb") as f:
+            f.write(b"short")
+        restarted.submit_load(make_job(6, [key(3)], [6], is_promotion=True))
+        res = drain(restarted)
+        assert len(res) == 1
+        assert not res[0].success
+        assert lookup_and_wait(restarted, [key(3)]) == [LookupResult.MISS]
+        assert not os.path.exists(path3)
+        assert restarted._cache_bytes == block_bytes
+
+        # External deletion failure control on remaining key(1).
+        path1 = restarted.file_mapper.get_file_name(key(1))
+        assert lookup_and_wait(restarted, [key(1)]) == [LookupResult.HIT]
+        os.remove(path1)
+        restarted.submit_load(make_job(7, [key(1)], [7], is_promotion=True))
+        res = drain(restarted)
+        assert len(res) == 1
+        assert not res[0].success
+        assert restarted._cache_bytes == 0
+    finally:
+        restarted.shutdown()
+
+
+def test_bounded_tier_per_rank_budget_isolation(tmp_path):
+    """Each rank enforces max_bytes independently on its own _r<rank> dir."""
+    tier0, _ = make_bounded_tier(tmp_path, max_blocks=1, tp_size=2, rank=0)
+    tier1, _ = make_bounded_tier(tmp_path, max_blocks=1, tp_size=2, rank=1)
+    try:
+        tier0.submit_store(make_job(1, [key(1)], [0]))
+        tier1.submit_store(make_job(2, [key(1)], [0]))
+        assert drain(tier0)[0].success
+        assert drain(tier1)[0].success
+
+        # Second block on rank 0 evicts rank 0's block without affecting rank 1.
+        tier0.submit_store(make_job(3, [key(2)], [1]))
+        assert drain(tier0)[0].success
+        assert not os.path.exists(tier0.file_mapper.get_file_name(key(1)))
+        assert os.path.exists(tier0.file_mapper.get_file_name(key(2)))
+        assert os.path.exists(tier1.file_mapper.get_file_name(key(1)))
+        assert tier0._cache_bytes == tier0.max_bytes
+        assert tier1._cache_bytes == tier1.max_bytes
+    finally:
+        tier0.shutdown()
+        tier1.shutdown()
+
+
+def test_unbounded_tier_never_acquires_capacity_lock(fs_tier):
+    """When max_bytes is None, store/load/completion/stats must not touch
+    _capacity_lock."""
+    tier, _ = fs_tier
+
+    class _SpyLock:
+        def __init__(self, inner: threading.Lock) -> None:
+            self._inner = inner
+            self.acquires = 0
+
+        def __enter__(self):
+            self.acquires += 1
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    spy = _SpyLock(tier._capacity_lock)
+    tier._capacity_lock = spy  # type: ignore[assignment]
+
+    tier.submit_store(make_job(1, [key(1)], [0]))
+    assert drain(tier)[0].success
+    tier.submit_load(make_job(2, [key(1)], [1], is_promotion=True))
+    assert drain(tier)[0].success
+    assert tier.get_stats() is None
+    assert spy.acquires == 0
+
+
+def test_bounded_tier_counts_partial_store_failure(tmp_path, monkeypatch):
+    import vllm.v1.kv_offload.tiering.fs.manager as manager_module
+
+    tier, _ = make_bounded_tier(tmp_path)
+    original = manager_module.batch_store_block
+
+    def partial_store(paths, view, offsets, *args):
+        original(paths[:1], view, offsets[:1], *args)
+        raise OSError("injected failure after first block")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(manager_module, "batch_store_block", partial_store)
+            tier.submit_store(make_job(1, [key(1), key(2)]))
+            assert not drain(tier)[0].success
+        assert tier.get_stats().reduce()[tier.CACHE_BYTES] == tier._block_size
+        tier.submit_store(make_job(2, [key(3), key(4)]))
+        assert drain(tier)[0].success
+        assert not os.path.exists(tier.file_mapper.get_file_name(key(1)))
+        assert tier.get_stats().reduce()[tier.CACHE_BYTES] == tier.max_bytes
+    finally:
+        tier.shutdown()
+
+
+def test_bounded_tier_skips_oversized_batch_without_eviction(tmp_path):
+    tier, _ = make_bounded_tier(tmp_path, max_blocks=1, enable_kv_events=True)
+    try:
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        assert all(result.success for result in drain(tier))
+        _ = list(tier.take_events())
+
+        tier.submit_store(make_job(2, [key(2), key(3)], [1, 2]))
+        results = drain(tier)
+        assert len(results) == 1
+        assert not results[0].success
+        assert os.path.exists(tier.file_mapper.get_file_name(key(1)))
+        assert not os.path.exists(tier.file_mapper.get_file_name(key(2)))
+        assert not os.path.exists(tier.file_mapper.get_file_name(key(3)))
+        assert list(tier.take_events()) == []
+        assert lookup_and_wait(tier, [key(2), key(3)]) == [
+            LookupResult.MISS,
+            LookupResult.MISS,
+        ]
+    finally:
+        tier.shutdown()
+
+
+def test_bounded_tier_protects_inflight_load_from_eviction(tmp_path, monkeypatch):
+    import vllm.v1.kv_offload.tiering.fs.manager as manager_module
+
+    tier, _ = make_bounded_tier(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    original_load = manager_module.batch_load_block
+
+    def blocked_load(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(manager_module, "batch_load_block", blocked_load)
+    try:
+        tier.submit_store(make_job(1, [key(1), key(2)]))
+        assert all(result.success for result in drain(tier))
+        tier.submit_load(make_job(2, [key(1)], [3], is_promotion=True))
+        assert started.wait(timeout=5)
+        tier.submit_store(make_job(3, [key(3)], [2]))
+
+        path3 = tier.file_mapper.get_file_name(key(3))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not os.path.exists(path3):
+            time.sleep(0.01)
+        assert os.path.exists(tier.file_mapper.get_file_name(key(1)))
+        assert not os.path.exists(tier.file_mapper.get_file_name(key(2)))
+        assert os.path.exists(path3)
+    finally:
+        release.set()
+        drain(tier)
+        tier.shutdown()
+
+
+def test_bounded_tier_restores_accounting_after_restart(tmp_path):
+    tier, tensor = make_bounded_tier(tmp_path)
+    tier.submit_store(make_job(1, [key(1), key(2)]))
+    assert all(result.success for result in drain(tier))
+    tier.shutdown()
+
+    restarted = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        max_bytes=2 * tensor.stride(0) * tensor.element_size(),
+    )
+    try:
+        assert restarted._cache_bytes == restarted.max_bytes
+        restarted.submit_store(make_job(2, [key(3)], [2]))
+        assert all(result.success for result in drain(restarted))
+        assert restarted._cache_bytes <= restarted.max_bytes
+    finally:
+        restarted.shutdown()
+
+
+def test_bounded_tier_stats_do_not_scan_filesystem(tmp_path, monkeypatch):
+    tier, _ = make_bounded_tier(tmp_path)
+    try:
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        assert all(result.success for result in drain(tier))
+        monkeypatch.setattr(os, "walk", MagicMock(side_effect=AssertionError))
+
+        with tier._capacity_lock:
+            stats = tier.get_stats()
+        assert stats is not None
+        reduced = stats.reduce()
+        assert reduced[tier.CACHE_BYTES] == tier._block_size
+        assert reduced[tier.CACHE_ENTRIES] == 1
+    finally:
+        tier.shutdown()
+
+
+def test_bounded_tier_keeps_protection_until_last_reader(tmp_path, monkeypatch):
+    import vllm.v1.kv_offload.tiering.fs.manager as module
+
+    tier, _ = make_bounded_tier(tmp_path, max_blocks=1)
+    gate = threading.Event()
+    started = threading.Event()
+    original = module.batch_load_block
+
+    def load(paths, view, offsets, *args):
+        if offsets[0] == 2 * tier._block_size:
+            started.set()
+            assert gate.wait(10)
+        return original(paths, view, offsets, *args)
+
+    try:
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        assert drain(tier)[0].success
+        monkeypatch.setattr(module, "batch_load_block", load)
+        tier.submit_load(make_job(2, [key(1)], [2], is_promotion=True))
+        assert started.wait(5)
+        tier.submit_load(make_job(3, [key(1)], [3], is_promotion=True))
+        results: dict[int, JobResult] = {}
+        deadline = time.monotonic() + 5
+        while 3 not in results and time.monotonic() < deadline:
+            results.update((r.job_id, r) for r in tier.get_finished_jobs())
+            time.sleep(0.01)
+        assert results[3].success
+        tier.submit_store(make_job(4, [key(2)], [1]))
+        while 4 not in results and time.monotonic() < deadline:
+            results.update((r.job_id, r) for r in tier.get_finished_jobs())
+            time.sleep(0.01)
+        assert not results[4].success
+        assert os.path.exists(tier.file_mapper.get_file_name(key(1)))
+    finally:
+        gate.set()
+        drain(tier)
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("max_bytes", [-1, 1.5, True])
+def test_bounded_tier_rejects_invalid_capacity(tmp_path, max_bytes):
+    tensor = _page_aligned_zero_tensor(1, _BLOCK_ELEMENTS)
+    error = ValueError if max_bytes == -1 else TypeError
+    with pytest.raises(error, match="max_bytes"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            max_bytes=max_bytes,
+        )
+
+
+def test_bounded_tier_rejects_read_only_access_mode(tmp_path):
+    tensor = _page_aligned_zero_tensor(1, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match="read-only"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            max_bytes=tensor.stride(0) * tensor.element_size(),
+            access_mode="read",
+        )
+
+
+def test_bounded_tier_metric_definitions_and_factory(tmp_path):
+    assert FileSystemTierManager.build_metric_definitions({}) == {}
+    defs = FileSystemTierManager.build_metric_definitions({"max_bytes": 1024})
+    assert set(defs) == {
+        FileSystemTierManager.CACHE_BYTES,
+        FileSystemTierManager.CACHE_ENTRIES,
+    }
+    tensor = _page_aligned_zero_tensor(2, _BLOCK_ELEMENTS)
+    budget = tensor.stride(0) * tensor.element_size()
+    tier = SecondaryTierFactory.create_secondary_tier(
+        {
+            "type": "fs",
+            "root_dir": str(tmp_path),
+            "max_bytes": budget,
+            "n_read_threads": 1,
+            "n_write_threads": 1,
+        },
+        _parent_ctx(memoryview(tensor.numpy())),
+        _MOCK_OFFLOADING_SPEC,
+    )
+    try:
+        assert isinstance(tier, FileSystemTierManager)
+        assert tier.max_bytes == budget
+    finally:
+        tier.shutdown()
 
 
 def test_store_marks_a_cached_miss_present(fs_tier):

@@ -439,6 +439,20 @@ const DEFINITIONS: &[Definition] = &[
         labels: &["resource"],
         kind: Kind::Gauge,
     },
+    // `FileSystemTierManager.build_metric_definitions`, declared only when
+    // `max_bytes` is configured.
+    Definition {
+        name: "vllm:kv_offload_fs_cache_bytes",
+        help: "Current filesystem KV cache block-data bytes",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
+        name: "vllm:kv_offload_fs_cache_entries",
+        help: "Current filesystem KV cache block entry count",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
 ];
 
 /// Constructor of histograms with fixed bucket bounds.
@@ -851,5 +865,42 @@ mod tests {
             vllm:kvcr_transfer_blocks_total{model_name="model",engine="0",operation="remote_deliver"} 2.0
             vllm:kvcr_transfer_bytes_total{model_name="model",engine="0",operation="remote_deliver"} 8192.0
             vllm:kvcr_unserved_blocks_total{model_name="model",engine="0",scope="remote_deliver",reason="not_resident"} 128.0"##]].assert_eq(&kvcr_series());
+    }
+
+    #[test]
+    fn fs_cache_stats_are_recorded_into_fs_metrics() {
+        let metrics = Metrics::new();
+        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let stats = OffloadingStats {
+            data: BTreeMap::from([
+                (
+                    "vllm:kv_offload_fs_cache_bytes".to_string(),
+                    BTreeMap::from([(vec![], OffloadingSample::Value(4194304.0))]),
+                ),
+                (
+                    "vllm:kv_offload_fs_cache_entries".to_string(),
+                    BTreeMap::from([(vec![], OffloadingSample::Value(2.0))]),
+                ),
+            ]),
+            info: None,
+        };
+        handles.kv_connector.record(&KvConnectorStats::Offloading(stats));
+
+        let fs_series = metrics
+            .render()
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                line.starts_with("vllm:kv_offload_fs_")
+                    || line.starts_with("# HELP vllm:kv_offload_fs_")
+            })
+            .sorted()
+            .join("\n");
+        expect![[r##"
+            # HELP vllm:kv_offload_fs_cache_bytes Current filesystem KV cache block-data bytes.
+            # HELP vllm:kv_offload_fs_cache_entries Current filesystem KV cache block entry count.
+            vllm:kv_offload_fs_cache_bytes{model_name="model",engine="0"} 4194304.0
+            vllm:kv_offload_fs_cache_entries{model_name="model",engine="0"} 2.0"##]]
+        .assert_eq(&fs_series);
     }
 }
