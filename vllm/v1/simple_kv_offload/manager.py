@@ -87,19 +87,19 @@ class _LifecycleInterval:
 class _SimpleCPUBlockLifecycleTracker:
     """Tracks hashed CPU blocks for warm occupancy and lifetime metrics.
 
-    Plugs into ``BlockPool.metrics_collector`` so capacity eviction updates
+    Plugs into `BlockPool.metrics_collector` so capacity eviction updates
     residency state. Lifetime / idle / TTFD mirror OffloadingConnector CPU
     chunk lifecycle metrics. Prefix-cache resets clear state without emitting
     observations.
 
-    Not a ``KVCacheMetricsCollector`` subclass: that class samples ~1% of
-    blocks and drains ``KVCacheEvictionEvent``s for the GPU logger path.
+    Not a `KVCacheMetricsCollector` subclass: that class samples ~1% of
+    blocks and drains `KVCacheEvictionEvent`s for the GPU logger path.
     SimpleCPU needs every hashed eviction, different labels, and its own
     drain into connector stats.
 
-    ``ever_used`` / demand times are set only via ``mark_used`` at load
-    admission, not on every ``BlockPool.touch``. Lookup pins in
-    ``get_num_new_matched_tokens`` must not count as demand if the request
+    `ever_used` / demand times are set only via `mark_used` at load
+    admission, not on every `BlockPool.touch`. Lookup pins in
+    `get_num_new_matched_tokens` must not count as demand if the request
     never loads.
     """
 
@@ -132,23 +132,21 @@ class _SimpleCPUBlockLifecycleTracker:
         """Drop residency without recording lifetime (prefix-cache reset)."""
         self._ready.clear()
 
-    def mark_ready(self, block_id: int) -> None:
+    def mark_ready(self, block_id: int, now: float | None = None) -> None:
         if block_id not in self._ready:
-            now = time.monotonic()
-            self._ready[block_id] = _ReadyBlockState(
-                ready_time=now, last_demand_time=now
-            )
+            ts = time.monotonic() if now is None else now
+            self._ready[block_id] = _ReadyBlockState(ready_time=ts, last_demand_time=ts)
 
-    def mark_used(self, block_id: int) -> None:
+    def mark_used(self, block_id: int, now: float | None = None) -> None:
         """Record that a hashed block was admitted for a CPU->GPU load."""
         state = self._ready.get(block_id)
         if state is None:
             return
-        now = time.monotonic()
+        ts = time.monotonic() if now is None else now
         if not state.ever_used:
             state.ever_used = True
-            self._interval_ttfd.append(now - state.ready_time)
-        state.last_demand_time = max(state.last_demand_time, now)
+            self._interval_ttfd.append(ts - state.ready_time)
+        state.last_demand_time = max(state.last_demand_time, ts)
 
     def drain_interval(self) -> _LifecycleInterval:
         interval = _LifecycleInterval(
@@ -649,8 +647,10 @@ class SimpleCPUOffloadScheduler:
 
         # Touch CPU blocks to prevent eviction during async load.
         self.cpu_block_pool.touch(cpu_blocks_to_touch)
-        for cpu_blk in cpu_blocks_to_touch:
-            self._block_lifecycle.mark_used(cpu_blk.block_id)
+        if cpu_blocks_to_touch:
+            now = time.monotonic()
+            for cpu_blk in cpu_blocks_to_touch:
+                self._block_lifecycle.mark_used(cpu_blk.block_id, now=now)
         # Release the temporary pin held since get_num_new_matched_tokens().
         self._free_pending_cpu_hit(pending)
 
@@ -1276,6 +1276,7 @@ class SimpleCPUOffloadScheduler:
         cpu_blocks = [self.cpu_block_pool.blocks[bid] for bid in cpu_block_ids]
 
         assert self._gpu_block_pool is not None
+        now = time.monotonic() if cpu_blocks else 0.0
         for i, (gpu_block_id, cpu_block) in enumerate(zip(gpu_block_ids, cpu_blocks)):
             gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
             primary_hash = gpu_block.block_hash
@@ -1286,7 +1287,7 @@ class SimpleCPUOffloadScheduler:
                 num_tokens=gpu_block.block_hash_num_tokens,
             )
             # Ready for hits once the primary hash is published.
-            self._block_lifecycle.mark_ready(cpu_block.block_id)
+            self._block_lifecycle.mark_ready(cpu_block.block_id, now=now)
             secondary_hashes = self._gpu_block_pool.cached_block_hashes_by_block.get(
                 gpu_block_id, ()
             )
